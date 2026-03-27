@@ -3,6 +3,12 @@ import os
 import torch
 import torch.distributed as dist
 
+try:
+    import torch_npu
+    _npu_available = True
+except:
+    _npu_available = False
+
 
 def get_global_rank() -> int:
     """
@@ -27,8 +33,10 @@ def get_world_size() -> int:
 
 def get_device() -> torch.device:
     """
-    Get current rank device.
+    Get current rank device (NPU or CUDA).
     """
+    if _npu_available:
+        return torch.device("npu", get_local_rank())
     return torch.device("cuda", get_local_rank())
 
 def get_sequence_parallel_group():

@@ -7,6 +7,11 @@ from typing import List, Optional, Tuple, Union
 
 import numpy as np
 import torch
+try:
+    import torch_npu
+    npu_available = True
+except Exception:
+    npu_available = False
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.schedulers.scheduling_utils import (KarrasDiffusionSchedulers,
                                                    SchedulerMixin,
@@ -458,8 +463,12 @@ class FlowUniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
             if order == 2:
                 rhos_p = torch.tensor([0.5], dtype=x.dtype, device=device)
             else:
-                rhos_p = torch.linalg.solve(R[:-1, :-1],
-                                            b[:-1]).to(device).to(x.dtype)
+                if npu_available:
+                    R_inv = torch.inverse(R[:-1, :-1])
+                    rhos_p = torch.matmul(R_inv, b[:-1]).to(device).to(x.dtype)
+                else:
+                    rhos_p = torch.linalg.solve(R[:-1, :-1],
+                                                b[:-1]).to(device).to(x.dtype)
         else:
             D1s = None
 
@@ -604,7 +613,11 @@ class FlowUniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
         if order == 1:
             rhos_c = torch.tensor([0.5], dtype=x.dtype, device=device)
         else:
-            rhos_c = torch.linalg.solve(R, b).to(device).to(x.dtype)
+            if npu_available:
+                R_inv = torch.inverse(R)
+                rhos_c = torch.matmul(R_inv, b).to(device).to(x.dtype)
+            else:
+                rhos_c = torch.linalg.solve(R, b).to(device).to(x.dtype)
 
         if self.predict_x0:
             x_t_ = sigma_t / sigma_s0 * x - alpha_t * h_phi_1 * m0

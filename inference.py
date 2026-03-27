@@ -1,7 +1,19 @@
 import os
 import sys
 import logging
+import time
 import torch
+
+try:
+    import torch_npu
+    # NPU compile mode optimization - use precompiled binary for stable execution
+    torch_npu.npu.set_compile_mode(jit_compile=False)
+    # Disable internal format optimization for operator compatibility
+    torch.npu.config.allow_internal_format = False
+    npu_available = True
+except Exception:
+    npu_available = False
+
 from tqdm import tqdm
 from omegaconf import OmegaConf
 from ovi.utils.io_utils import save_video
@@ -31,15 +43,19 @@ def main(config, args):
     global_rank = get_global_rank()
     local_rank = get_local_rank()
     device = local_rank
-    torch.cuda.set_device(local_rank)
+    if npu_available:
+        torch_npu.npu.set_device(local_rank)
+    else:
+        torch.cuda.set_device(local_rank)
     sp_size = config.get("sp_size", 1)
     assert sp_size <= world_size and world_size % sp_size == 0, "sp_size must be less than or equal to world_size and world_size must be divisible by sp_size."
 
     _init_logging(global_rank)
 
     if world_size > 1:
+        backend = "hccl" if npu_available else "nccl"
         torch.distributed.init_process_group(
-            backend="nccl",
+            backend=backend,
             init_method="env://",
             rank=global_rank,
             world_size=world_size)
@@ -108,6 +124,34 @@ def main(config, args):
         # Distribute across SP groups
         this_rank_eval_data = all_eval_data[sp_group_id :: num_sp_groups]
 
+    # Warm-up generation for NPU operator compilation/caching
+    if npu_available and len(this_rank_eval_data) > 0:
+        logging.info("Performing warm-up generation (2 steps) for NPU operator compilation...")
+        warmup_prompt, warmup_image = this_rank_eval_data[0]
+        warmup_hw = config.get("video_frame_height_width", None)
+        try:
+            ovi_engine.generate(
+                text_prompt=warmup_prompt,
+                image_path=warmup_image,
+                video_frame_height_width=warmup_hw,
+                seed=0,
+                solver_name=config.get("solver_name", "unipc"),
+                sample_steps=2,
+                shift=config.get("shift", 5.0),
+                video_guidance_scale=config.get("video_guidance_scale", 4.0),
+                audio_guidance_scale=config.get("audio_guidance_scale", 3.0),
+                slg_layer=config.get("slg_layer", 11),
+                video_negative_prompt=config.get("video_negative_prompt", ""),
+                audio_negative_prompt=config.get("audio_negative_prompt", ""),
+            )
+        except Exception:
+            pass
+        if npu_available:
+            torch.npu.synchronize()
+        else:
+            torch.cuda.synchronize()
+        logging.info("Warm-up complete. Starting actual generation...")
+
     for _, (text_prompt, image_path) in tqdm(enumerate(this_rank_eval_data)):
         video_frame_height_width = config.get("video_frame_height_width", None)
         seed = config.get("seed", 100)
@@ -120,6 +164,7 @@ def main(config, args):
         video_negative_prompt = config.get("video_negative_prompt", "")
         audio_negative_prompt = config.get("audio_negative_prompt", "")
         for idx in range(config.get("each_example_n_times", 1)):
+            gen_start = time.time()
             generated_video, generated_audio, generated_image = ovi_engine.generate(text_prompt=text_prompt,
                                                                     image_path=image_path,
                                                                     video_frame_height_width=video_frame_height_width,
@@ -133,6 +178,13 @@ def main(config, args):
                                                                     video_negative_prompt=video_negative_prompt,
                                                                     audio_negative_prompt=audio_negative_prompt)
             
+            if npu_available:
+                torch.npu.synchronize()
+            else:
+                torch.cuda.synchronize()
+            gen_elapsed = time.time() - gen_start
+            logging.info(f"Generation took {gen_elapsed:.2f}s")
+
             if sp_rank == 0:
                 formatted_prompt = format_prompt_for_filename(text_prompt)
                 output_path = os.path.join(output_dir, f"{formatted_prompt}_{'x'.join(map(str, video_frame_height_width))}_{seed+idx}_{global_rank}.mp4")

@@ -6,6 +6,12 @@ from torch.nn import functional as F
 from .filter import LowPassFilter1d
 from .filter import kaiser_sinc_filter1d
 
+try:
+    import torch
+    import torch_npu
+    npu_available=True
+except:
+    npu_available=False
 
 class UpSample1d(nn.Module):
     def __init__(self, ratio=2, kernel_size=None):
@@ -25,7 +31,10 @@ class UpSample1d(nn.Module):
     def forward(self, x):
         _, C, _ = x.shape
 
-        x = F.pad(x, (self.pad, self.pad), mode='replicate')
+        if npu_available:
+            x = F.pad(x.to(torch.float16), (self.pad, self.pad), mode='replicate').to(torch.bfloat16)
+        else:
+            x = F.pad(x, (self.pad, self.pad), mode='replicate')
         x = self.ratio * F.conv_transpose1d(
             x, self.filter.expand(C, -1, -1), stride=self.stride, groups=C)
         x = x[..., self.pad_left:-self.pad_right]

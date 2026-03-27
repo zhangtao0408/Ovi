@@ -1,0 +1,23 @@
+# Example config for Ascend NPU multi-card inference (8-way sequence parallel).
+# Copy or symlink to a local path and adjust ckpt_dir, text_prompt, image paths, and sp_size
+# to match your machine. Default upstream settings remain in inference_fusion.yaml.
+
+ckpt_dir: ./ckpts
+output_dir: ./outputs
+sample_steps: 20
+solver_name: unipc
+model_name: "720x720_5s" # ["720x720_5s", "960x960_5s", "960x960_10s"]
+shift: 5.0
+sp_size: 8
+audio_guidance_scale: 3.0
+video_guidance_scale: 4.0
+mode: "i2v" # ["t2v", "i2v", "t2i2v"] all comes with audio
+fp8: False
+cpu_offload: False
+seed: 103
+video_negative_prompt: "jitter, bad hands, blur, distortion"
+audio_negative_prompt: "robotic, muffled, echo, distorted"
+video_frame_height_width: [704, 1280]
+text_prompt: example_prompts/gpt_examples_i2v_single.csv
+slg_layer: 11
+each_example_n_times: 2

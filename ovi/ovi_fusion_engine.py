@@ -19,6 +19,13 @@ import traceback
 from omegaconf import OmegaConf
 from ovi.utils.processing_utils import clean_text, preprocess_image_tensor, snap_hw_to_multiple_of_32, scale_hw_to_area_divisible
 import re
+
+try:
+    import torch_npu
+    npu_available = True
+except ImportError:
+    npu_available = False
+
 from optimum.quanto import freeze, qint8, quantize
 
 DEFAULT_CONFIG = OmegaConf.load('ovi/configs/inference/inference_fusion.yaml')
@@ -118,6 +125,11 @@ class OviFusionEngine:
             model.set_rope_params()
         self.model = model
         if int8:
+            if npu_available:
+                raise NotImplementedError(
+                    "qint8 quantization (optimum.quanto) is not supported on Ascend NPU; "
+                    "set qint8: false in config or use CUDA."
+                )
             quantize(self.model, qint8)
             freeze(self.model)
 
@@ -138,7 +150,18 @@ class OviFusionEngine:
         self.target_area = model_specs["video_area"]
 
 
-        logging.info(f"OVI Fusion Engine initialized, cpu_offload={self.cpu_offload}. GPU VRAM allocated: {torch.cuda.memory_allocated(device)/1e9:.2f} GB, reserved: {torch.cuda.memory_reserved(device)/1e9:.2f} GB")
+        if npu_available:
+            logging.info(
+                f"OVI Fusion Engine initialized, cpu_offload={self.cpu_offload}. "
+                f"NPU memory allocated: {torch.npu.memory_allocated(device)/1e9:.2f} GB, "
+                f"reserved: {torch.npu.memory_reserved(device)/1e9:.2f} GB"
+            )
+        else:
+            logging.info(
+                f"OVI Fusion Engine initialized, cpu_offload={self.cpu_offload}. "
+                f"GPU VRAM allocated: {torch.cuda.memory_allocated(device)/1e9:.2f} GB, "
+                f"reserved: {torch.cuda.memory_reserved(device)/1e9:.2f} GB"
+            )
 
     @torch.inference_mode()
     def generate(self,
@@ -356,9 +379,13 @@ class OviFusionEngine:
             
     def offload_to_cpu(self, model):
         model = model.cpu()
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        torch.cuda.ipc_collect()
+        if npu_available:
+            torch.npu.synchronize()
+            torch.npu.empty_cache()
+        else:
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
 
         return model
 

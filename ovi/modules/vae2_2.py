@@ -7,6 +7,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 
+try:
+    import torch_npu
+    npu_available=True
+except:
+    npu_available=False
+
 __all__ = [
     "Wan2_2_VAE",
 ]
@@ -37,7 +43,11 @@ class CausalConv3d(nn.Conv3d):
             cache_x = cache_x.to(x.device)
             x = torch.cat([cache_x, x], dim=2)
             padding[4] -= cache_x.shape[2]
-        x = F.pad(x, padding)
+
+        if npu_available:
+            x = F.pad(x, padding).to(torch.bfloat16)
+        else:
+            x = F.pad(x, padding)
 
         return super().forward(x)
 

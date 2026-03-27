@@ -9,6 +9,18 @@ from torch import Tensor
 
 from .parallel_states import nccl_info
 
+try:
+    import torch_npu
+    _npu_available = True
+except:
+    _npu_available = False
+
+def _device_synchronize():
+    if _npu_available:
+        torch.npu.synchronize()
+    else:
+        torch.cuda.synchronize()
+
 
 def broadcast(input_: torch.Tensor):
     src = nccl_info.group_id * nccl_info.sp_size
@@ -53,7 +65,7 @@ def _all_to_all_4D(input: torch.tensor,
         # (P, seq_len/P, bs, hc/P, hs) scatter seqlen -all2all-> (P, seq_len/P, bs, hc/P, hs) scatter head
         if seq_world_size > 1:
             dist.all_to_all_single(output, input_t, group=group)
-            torch.cuda.synchronize()
+            _device_synchronize()
         else:
             output = input_t
         # if scattering the seq-dim, transpose the heads back to the original dimension
@@ -84,7 +96,7 @@ def _all_to_all_4D(input: torch.tensor,
         # (P, bs x hc/P, seqlen/P, hs) scatter seqlen -all2all-> (P, bs x seq_len/P, hc/P, hs) scatter head
         if seq_world_size > 1:
             dist.all_to_all_single(output, input_t, group=group)
-            torch.cuda.synchronize()
+            _device_synchronize()
         else:
             output = input_t
 

@@ -180,6 +180,10 @@ python setup.py install
 cd ../..  # Return to Ovi directory
 ```
 
+### Ascend NPU (optional)
+
+OVI inference on **Huawei Ascend** is maintained on branch **`dev/ascend-adapt`**. Install PyTorch and **`torch_npu`** following your **CANN** toolkit documentation (versions must match; do not rely on pinning CPU wheels in `requirements.txt` for the NPU build). On-device attention uses **MindIE-SD** helpers when `torch_npu` and `mindiesd` are both available; see **[docs/ascend_adaptation.md](docs/ascend_adaptation.md)** for the full file-level changelog, environment variables, and example `torchrun` script.
+
 ## Download Weights
 To download our main Ovi checkpoint, as well as T5 and vae decoder from Wan, and audio vae from MMAudio
 

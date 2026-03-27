@@ -6,6 +6,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 import math
 
+try:
+    import torch_npu
+    npu_available=True
+except:
+    npu_available=False
+
 if 'sinc' in dir(torch):
     sinc = torch.sinc
 else:
@@ -87,8 +93,12 @@ class LowPassFilter1d(nn.Module):
         _, C, _ = x.shape
 
         if self.padding:
-            x = F.pad(x, (self.pad_left, self.pad_right),
-                      mode=self.padding_mode)
+            if npu_available:
+                x = F.pad(x.to(torch.float16), (self.pad_left, self.pad_right),
+                        mode=self.padding_mode).to(torch.bfloat16)
+            else:
+                x = F.pad(x, (self.pad_left, self.pad_right),
+                        mode=self.padding_mode)
         out = F.conv1d(x, self.filter.expand(C, -1, -1),
                        stride=self.stride, groups=C)
 

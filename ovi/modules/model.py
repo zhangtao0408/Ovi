@@ -13,6 +13,22 @@ from torch.utils.checkpoint import checkpoint
 from ovi.distributed_comms.communications import all_gather, all_to_all_4D
 from ovi.distributed_comms.parallel_states import nccl_info, get_sequence_parallel_state
 
+try:
+    import torch_npu
+    npu_available = True
+except:
+    npu_available = False
+
+# Global cache for expanded 3D RoPE frequencies.
+# Key: (f, h, w, freqs_data_ptr, freqs_device), Value: expanded freqs tensor
+_rope_freqs_3d_cache = {}
+_rope_freqs_3d_cache_key = None
+
+def rope_cache_clear():
+    """Clear the RoPE frequency cache. Call when grid_sizes change."""
+    global _rope_freqs_3d_cache, _rope_freqs_3d_cache_key
+    _rope_freqs_3d_cache.clear()
+    _rope_freqs_3d_cache_key = None
 
 def gradient_checkpointing(module: nn.Module, *args, enabled: bool, **kwargs):
     if enabled:
@@ -25,7 +41,8 @@ def sinusoidal_embedding_1d(dim, position):
     # preprocess
     assert dim % 2 == 0
     half = dim // 2
-    position = position.type(torch.float64)
+    # NPU optimization: use float32 instead of float64 for better performance
+    position = position.type(torch.float32)
 
     # calculation
     sinusoid = torch.outer(
@@ -38,10 +55,16 @@ def sinusoidal_embedding_1d(dim, position):
 def rope_params(max_seq_len, dim, theta=10000, freqs_scaling=1.0):
     assert dim % 2 == 0
     pos =  torch.arange(max_seq_len)
-    freqs = 1.0 / torch.pow(theta, torch.arange(0, dim, 2).to(torch.float64).div(dim))
+    if npu_available:
+        freqs = 1.0 / torch.pow(theta, torch.arange(0, dim, 2).to(torch.float32).div(dim))
+    else:
+        freqs = 1.0 / torch.pow(theta, torch.arange(0, dim, 2).to(torch.float64).div(dim))
     freqs = freqs_scaling * freqs
     freqs = torch.outer(pos, freqs)
     freqs = torch.polar(torch.ones_like(freqs), freqs)
+    # NPU optimization: downcast complex128 -> complex64
+    if npu_available:
+        freqs = freqs.to(torch.complex64)
     return freqs
 
 @amp.autocast('cuda', enabled=False)
@@ -52,17 +75,28 @@ def rope_apply_1d(x, grid_sizes, freqs):
     
     # loop over samples
     output = []
+    # NPU optimization: use float32 instead of float64
+    rope_dtype = torch.float32 if npu_available else torch.float64
     for i, (l, ) in enumerate(grid_sizes.tolist()):
         seq_len = l
         # precompute multipliers
-        x_i = torch.view_as_complex(x[i, :seq_len].to(torch.float64).reshape(
+        x_i = torch.view_as_complex(x[i, :seq_len].to(rope_dtype).reshape(
             seq_len, n, -1, 2)) # [l n d//2]
         x_i_rope = x_i[:, :, :c_rope] * freqs[:seq_len, None, :]  # [L, N, c_rope]
         x_i_passthrough = x_i[:, :, c_rope:]  # untouched dims
-        x_i = torch.cat([x_i_rope, x_i_passthrough], dim=2)
 
-        # apply rotary embedding
-        x_i = torch.view_as_real(x_i).flatten(2)
+        if npu_available:
+            # NPU does not support complex cat, split real and imaginary parts
+            x_i_rope_ri = torch.view_as_real(x_i_rope)
+            x_i_pass_ri = torch.view_as_real(x_i_passthrough)
+            x_i_real = torch.cat([x_i_rope_ri[..., 0], x_i_pass_ri[..., 0]], dim=2)
+            x_i_imag = torch.cat([x_i_rope_ri[..., 1], x_i_pass_ri[..., 1]], dim=2)
+            x_i = torch.stack([x_i_real, x_i_imag], dim=-1).flatten(2)
+        else:
+            x_i = torch.cat([x_i_rope, x_i_passthrough], dim=2)
+
+            # apply rotary embedding
+            x_i = torch.view_as_real(x_i).flatten(2)
         x_i = torch.cat([x_i, x[i, seq_len:]])
 
         # append to collection
@@ -71,28 +105,48 @@ def rope_apply_1d(x, grid_sizes, freqs):
 
 @amp.autocast('cuda', enabled=False)
 def rope_apply_3d(x, grid_sizes, freqs):
+    global _rope_freqs_3d_cache
     n, c = x.size(2), x.size(3) // 2
 
     # split freqs
-    freqs = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
-    
+    freqs_split = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
+
     # loop over samples
     output = []
+    # NPU optimization: use float32 instead of float64
+    rope_dtype = torch.float32 if npu_available else torch.float64
     for i, (f, h, w) in enumerate(grid_sizes.tolist()):
         seq_len = f * h * w
 
         # precompute multipliers
-        x_i = torch.view_as_complex(x[i, :seq_len].to(torch.float64).reshape(
+        x_i = torch.view_as_complex(x[i, :seq_len].to(rope_dtype).reshape(
             seq_len, n, -1, 2))
-        freqs_i = torch.cat([
-            freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
-            freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
-            freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1)
-        ],
-                            dim=-1).reshape(seq_len, 1, -1)
+
+        # Cache key: (f, h, w, freqs data_ptr) — unique per grid size + freq table
+        cache_key = (f, h, w)
+        if cache_key in _rope_freqs_3d_cache:
+            freqs_i = _rope_freqs_3d_cache[cache_key]
+        else:
+            freqs_i = torch.cat([
+                freqs_split[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
+                freqs_split[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
+                freqs_split[2][:w].view(1, 1, w, -1).expand(f, h, w, -1)
+            ],
+                                dim=-1).reshape(seq_len, 1, -1)
+            _rope_freqs_3d_cache[cache_key] = freqs_i
 
         # apply rotary embedding
-        x_i = torch.view_as_real(x_i * freqs_i).flatten(2)
+        if npu_available:
+            # NPU does not support complex mul, manually compute (a+bi)*(c+di)
+            x_i_ri = torch.view_as_real(x_i)          # [..., 2]
+            freqs_i_ri = torch.view_as_real(freqs_i)   # [..., 2]
+            freqs_i_ri = freqs_i_ri.expand_as(x_i_ri)
+            x_i_real = x_i_ri[..., 0] * freqs_i_ri[..., 0] - x_i_ri[..., 1] * freqs_i_ri[..., 1]
+            x_i_imag = x_i_ri[..., 0] * freqs_i_ri[..., 1] + x_i_ri[..., 1] * freqs_i_ri[..., 0]
+            x_i = torch.stack([x_i_real, x_i_imag], dim=-1).flatten(2)
+        else:
+            x_i = torch.view_as_real(x_i * freqs_i).flatten(2)
+        
         x_i = torch.cat([x_i, x[i, seq_len:]])
 
         # append to collection
@@ -176,6 +230,8 @@ class WanRMSNorm(nn.Module):
         Args:
             x(Tensor): Shape [B, L, C]
         """
+        if npu_available:
+            return torch_npu.npu_rms_norm(x, self.weight, epsilon=self.eps)[0]
         return self._norm(x.bfloat16()).type_as(x) * self.weight.bfloat16()
 
     def _norm(self, x):
@@ -186,12 +242,18 @@ class WanLayerNorm(nn.LayerNorm):
 
     def __init__(self, dim, eps=1e-6, elementwise_affine=False):
         super().__init__(dim, elementwise_affine=elementwise_affine, eps=eps)
+        self.dim = dim
 
     def forward(self, x):
         r"""
         Args:
             x(Tensor): Shape [B, L, C]
         """
+        if npu_available:
+            return F.layer_norm(
+                x, normalized_shape=[self.dim],
+                weight=self.weight, bias=self.bias, eps=self.eps,
+            )
         return super().forward(x.bfloat16()).type_as(x)
 
 

@@ -1,4 +1,5 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
+import os
 import torch
 
 try:
@@ -15,11 +16,41 @@ except ModuleNotFoundError:
 
 import warnings
 
+try:
+    import torch_npu
+    from mindiesd import attention_forward, attention_forward_varlen
+    npu_available=True
+except:
+    npu_available=False
+
+# NPU attention algorithm selection via environment variable
+ALGO = int(os.getenv('ALGO', 0))
+
 __all__ = [
     'flash_attention',
     'attention',
     'attention_with_weights',
 ]
+
+
+def _npu_attention_dispatch(q, k, v, dropout_p=0., softmax_scale=None, causal=False):
+    """
+    NPU multi-backend attention dispatch based on ALGO environment variable.
+    ALGO=0: fused_attn_score (default, good compatibility)
+    ALGO=1: ascend_laser_attention (best for self-attention)
+    """
+    # Force bfloat16 for NPU attention paths
+    q = q.to(torch.bfloat16)
+    k = k.to(torch.bfloat16)
+    v = v.to(torch.bfloat16)
+    
+    is_self_attn = (q.shape[1] == k.shape[1])
+    
+    if ALGO == 1 and is_self_attn:
+        return attention_forward(q, k, v, op_type="ascend_laser_attention")
+    
+    # Default: ALGO == 0
+    return attention_forward(q, k, v, op_type="fused_attn_score")
 
 
 def flash_attention(
@@ -50,9 +81,28 @@ def flash_attention(
     deterministic:  bool. If True, slightly slower and uses more memory.
     dtype:          torch.dtype. Apply when dtype of q/k/v is not float16/bfloat16.
     """
+    if (q_lens is None and k_lens is None) and npu_available:  
+        return attention(
+            q=q,
+            k=k,
+            v=v,
+            q_lens=q_lens,
+            k_lens=k_lens,
+            dropout_p=dropout_p,
+            softmax_scale=softmax_scale,
+            q_scale=q_scale,
+            causal=causal,
+            window_size=window_size,
+            deterministic=deterministic,
+            dtype=dtype,
+            fa_version=version,
+        )
     half_dtypes = (torch.float16, torch.bfloat16)
     assert dtype in half_dtypes
-    assert q.device.type == 'cuda' and q.size(-1) <= 256
+    if npu_available:
+        assert q.device.type == 'npu' and q.size(-1) <= 256
+    else:
+        assert q.device.type == 'cuda' and q.size(-1) <= 256
 
     # params
     b, lq, lk, out_dtype = q.size(0), q.size(1), k.size(1), q.dtype
@@ -114,7 +164,7 @@ def flash_attention(
             x = x[0]
         x = x.unflatten(0, (b, lq))
         
-    else:
+    elif FLASH_ATTN_2_AVAILABLE:
         assert FLASH_ATTN_2_AVAILABLE
         x = flash_attn.flash_attn_varlen_func(
             q=q,
@@ -131,6 +181,19 @@ def flash_attention(
             causal=causal,
             window_size=window_size,
             deterministic=deterministic).unflatten(0, (b, lq))
+    elif npu_available:
+        x = attention_forward_varlen(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=[0] + q_lens.cumsum(0).tolist(),
+            cu_seqlens_k=[0] + k_lens.cumsum(0).tolist(),
+            dropout_p=dropout_p,
+            softmax_scale=softmax_scale,
+            causal=causal,
+        ).unflatten(0, (b, lq))
+    else:
+        raise 
 
     # output
     return x.type(out_dtype)
@@ -278,6 +341,10 @@ def attention(
             dtype=dtype,
             version=fa_version,
         )
+    elif npu_available:
+        # Use NPU multi-backend dispatch for better performance
+        return _npu_attention_dispatch(q, k, v, dropout_p=dropout_p,
+                                        softmax_scale=softmax_scale, causal=causal)
     else:
         if q_lens is not None or k_lens is not None:
             warnings.warn(
